@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SiriDroid</string>
+    <string name="notification_channel_name">Assistant</string>
+    <string name="notification_channel_desc">Always-on assistant listening for the wake word</string>
+    <string name="notification_title">Assistant is listening</string>
+    <string name="notification_text">Say "%1$s" to talk</string>
+    <string name="notification_stop">Stop</string>
+</resources>
