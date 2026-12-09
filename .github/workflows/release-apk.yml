@@ -31,7 +31,10 @@ jobs:
           yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
           "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" \
             "platforms;android-35" "build-tools;35.0.0"
+          # GitHub-hosted runners also set ANDROID_SDK_ROOT to a preinstalled SDK.
+          # AGP fails the release build if the two variables point at different trees.
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
 
       - name: Create a throwaway sideload keystore
         run: |
