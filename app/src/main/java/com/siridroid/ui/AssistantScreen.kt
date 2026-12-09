@@ -47,9 +47,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.siridroid.core.AppSettings
 import com.siridroid.core.AssistantBridge
 import com.siridroid.core.ChatMessage
 import com.siridroid.core.Phase
+import com.siridroid.core.Settings
 import com.siridroid.service.AssistantService
 
 @Composable
@@ -60,6 +62,7 @@ fun AssistantScreen() {
     val messages by AssistantBridge.messages.collectAsState()
     val running by AssistantBridge.running.collectAsState()
     val error by AssistantBridge.error.collectAsState()
+    val settings by Settings.settingsFlow.collectAsState(initial = AppSettings())
     val listState = rememberLazyListState()
 
     LaunchedEffect(messages.size) {
@@ -120,7 +123,11 @@ fun AssistantScreen() {
 
         if (messages.isEmpty()) {
             Text(
-                text = "Say \u201cHey Siri\u201d and then your request.\nEverything runs on this phone \u2014 wake word, speech, and (optionally) AI.",
+                text = if (settings.wakeWordEnabled) {
+                    "Say \u201c${settings.wakePhrase}\u201d and then your request.\nSpeech runs on this phone. AI is sent only to the provider you choose."
+                } else {
+                    "Wake word is off, so the microphone stays closed until you tap Talk or hold the side button.\nSpeech runs on this phone. AI is sent only to the provider you choose."
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -161,7 +168,9 @@ fun AssistantScreen() {
         ) {
             if (running) {
                 FilledTonalButton(onClick = { AssistantService.stop(context) }) {
-                    Text("Stop listening")
+                    Text(
+                        if (!settings.wakeWordEnabled && phase == Phase.IDLE) "Stop" else "Stop listening",
+                    )
                 }
                 OutlinedButton(onClick = { AssistantService.capture(context) }) {
                     Text("Talk")

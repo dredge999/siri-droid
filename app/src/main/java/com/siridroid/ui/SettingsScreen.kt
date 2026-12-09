@@ -64,7 +64,6 @@ private fun shortLabel(type: AiProviderType): String = when (type) {
     AiProviderType.POLLINATIONS -> "Pollinations"
     AiProviderType.GROQ -> "Groq (free)"
     AiProviderType.GEMINI_API -> "Gemini (cloud)"
-    AiProviderType.GEMINI_NANO -> "Gemini Nano (beta)"
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -121,7 +120,11 @@ fun SettingsScreen() {
         SettingsCard(title = "Assistant") {
             AccessibleSwitchRow(
                 label = "Wake word",
-                description = "Listen continuously for \u201c${settings.wakePhrase}\u201d",
+                description = if (settings.wakeWordEnabled) {
+                    "Listen continuously for \u201c${settings.wakePhrase}\u201d"
+                } else {
+                    "Off. The microphone opens only for the side button or the Talk button, then closes."
+                },
                 checked = settings.wakeWordEnabled,
                 onCheckedChange = { on ->
                     scope.launch { Settings.update { it.copy(wakeWordEnabled = on) } }
@@ -219,18 +222,7 @@ fun SettingsScreen() {
                 }
             }
 
-            if (settings.aiProvider == AiProviderType.GEMINI_NANO) {
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    text = "Gemini Nano is a developer-preview (beta) feature. On a Pixel it requires enrolling your Google account in the Android AICore beta — not recommended on a main phone. Pick \u201cGemini (cloud)\u201d instead: it's stable, has a free tier, and only needs an API key from Google AI Studio.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
-
-            if (settings.aiProvider != AiProviderType.NONE &&
-                settings.aiProvider != AiProviderType.GEMINI_NANO
-            ) {
+            if (settings.aiProvider != AiProviderType.NONE) {
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
                     value = settings.aiBaseUrl,

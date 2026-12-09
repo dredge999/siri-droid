@@ -48,6 +48,13 @@ object ModelManager {
             val client = OkHttpClient.Builder()
                 .connectTimeout(20, TimeUnit.SECONDS)
                 .readTimeout(300, TimeUnit.SECONDS)
+                .addNetworkInterceptor { chain ->
+                    val request = chain.request()
+                    if (request.url.scheme != "https") {
+                        throw IOException("Refusing a non-https model download.")
+                    }
+                    chain.proceed(request)
+                }
                 .build()
             val tmp = File(context.cacheDir, "$MODEL_NAME.zip")
 
@@ -64,6 +71,9 @@ object ModelManager {
                         while (input.read(buf).also { read = it } != -1) {
                             out.write(buf, 0, read)
                             done += read
+                            if (done > MODEL_ZIP_MAX_BYTES) {
+                                throw IOException("Model download is larger than expected.")
+                            }
                             if (total > 0) {
                                 _state.value = DownloadState(
                                     downloading = true,
@@ -77,7 +87,13 @@ object ModelManager {
                 }
 
                 _state.value = DownloadState(downloading = true, progress = 1f, message = "Extracting model…")
-                extractZip(tmp, modelDir(context))
+                val dest = modelDir(context)
+                try {
+                    extractZip(tmp, dest)
+                } catch (extractError: Exception) {
+                    dest.deleteRecursively()
+                    throw extractError
+                }
                 tmp.delete()
                 _state.value = DownloadState(
                     downloading = false,
@@ -94,15 +110,26 @@ object ModelManager {
 
     /** Strips the zip's top-level folder so files land directly in [dest]. */
     private fun extractZip(zip: File, dest: File) {
+        dest.mkdirs()
+        var written = 0L
         ZipInputStream(zip.inputStream().buffered()).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
                 if (!entry.isDirectory) {
-                    val stripped = entry.name.substringAfter('/')
-                    if (stripped.isNotEmpty()) {
-                        val out = File(dest, stripped)
-                        out.parentFile?.mkdirs()
-                        out.outputStream().buffered().use { os -> zis.copyTo(os) }
+                    val out = safeZipOutput(dest, entry.name)
+                        ?: throw IOException("Refusing unsafe model archive entry.")
+                    out.parentFile?.mkdirs()
+                    out.outputStream().buffered().use { os ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = zis.read(buf)
+                            if (n < 0) break
+                            written += n
+                            if (written > MODEL_ZIP_MAX_BYTES) {
+                                throw IOException("Model archive is larger than expected.")
+                            }
+                            os.write(buf, 0, n)
+                        }
                     }
                 }
                 zis.closeEntry()

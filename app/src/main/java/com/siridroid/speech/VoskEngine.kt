@@ -41,9 +41,20 @@ class VoskEngine {
     val modelLoaded: Boolean
         get() = synchronized(lock) { model != null }
 
+    init {
+        // Quietest public level: warnings and errors only, not recognition text.
+        runCatching { LibVosk.setLogLevel(LogLevel.WARNINGS) }
+    }
+
     fun loadModel(modelPath: String) {
         synchronized(lock) {
             LibVosk.setLogLevel(LogLevel.WARNINGS)
+            if (model != null) {
+                runCatching { recognizer?.close() }
+                recognizer = null
+                runCatching { model?.close() }
+                model = null
+            }
             model = Model(modelPath)
         }
     }
