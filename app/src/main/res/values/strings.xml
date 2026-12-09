@@ -2,8 +2,12 @@
 <resources>
     <string name="app_name">SiriDroid</string>
     <string name="notification_channel_name">Assistant</string>
-    <string name="notification_channel_desc">Always-on assistant listening for the wake word</string>
+    <string name="notification_channel_desc">Assistant status and push-to-talk controls</string>
     <string name="notification_title">Assistant is listening</string>
     <string name="notification_text">Say "%1$s" to talk</string>
+    <string name="notification_title_idle">Assistant is ready</string>
+    <string name="notification_text_idle">Microphone is off until you tap Talk or hold the side button.</string>
+    <string name="notification_title_capture">Listening</string>
+    <string name="notification_text_capture">Speak now. The microphone closes when you finish.</string>
     <string name="notification_stop">Stop</string>
 </resources>

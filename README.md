@@ -1,8 +1,8 @@
 # SiriDroid
 
-A Siri-style voice assistant for Android: wake word, on-device speech recognition
-and speech output, and optional AI backends (Ollama, OpenAI, Grok/xAI,
-Pollinations, or keyless on-device Gemini Nano).
+A Siri-style voice assistant for Android: optional wake word, on-device speech
+recognition and speech output, and optional OpenAI-compatible AI backends
+(Ollama, OpenAI, Grok/xAI, Pollinations, Groq, or Gemini cloud).
 
 Everything audio runs on-device with **VOSK** (speech recognition) and the built-in
 Android **TextToSpeech** engine. No data leaves the phone unless you enable an AI
@@ -10,9 +10,11 @@ provider.
 
 ## Features
 
-- **Wake word** — "Hey Siri" (configurable) detected continuously while the
-  assistant is running. Wake detection uses a VOSK grammar restricted to the
-  wake phrase, so it is accurate and cheap.
+- **Wake word** — "Hey Siri" (configurable). On by default: detection runs
+  continuously and uses a VOSK grammar restricted to the wake phrase. Turn it
+  off in Settings and the microphone opens only for an explicit Talk button or
+  side-button press, then is released as soon as that capture ends. The
+  setting applies immediately, including while the assistant is already running.
 - **Side button (assistant)** — set SiriDroid as the default **digital
   assistant** (Android 11+, via **Settings → Side button (assistant)**).
   Then holding the power button (or the assistant gesture) starts it
@@ -33,8 +35,12 @@ provider.
 - **TalkBack accessible** — screen headings, live regions that announce the
   assistant state and new replies, and switch rows exposed as single
   toggleable controls.
-- **Optional AI providers** (all OpenAI-chat-compatible except Gemini Nano):
-  - **Ollama** — point it at your server (`http://<host>:11434/v1`, no key).
+- **Optional AI providers** (all OpenAI-chat-compatible). Nothing is sent until
+  you pick a provider and speak a request that is not handled on-device.
+  Cleartext `http://` is accepted only for a local host (LAN IP, `localhost`,
+  or a `.local` name) so a local Ollama server works. Internet providers must
+  be `https://`.
+  - **Ollama** — point it at your server (`http://<lan-host>:11434/v1`, no key).
   - **OpenAI** — `https://api.openai.com/v1` + API key.
   - **Grok (xAI)** — `https://api.x.ai/v1` + xAI API key.
   - **Pollinations** — free, no key (`https://text.pollinations.ai/openai`);
@@ -46,9 +52,7 @@ provider.
     tier.
   - **Gemini (cloud)** — stable, free tier; key from Google AI Studio
     (`https://generativelanguage.googleapis.com/v1beta/openai`, default model
-    `gemini-2.5-flash`). Recommended over Nano on a main phone.
-  - **Gemini Nano** — keyless on-device AI via the ML Kit Prompt API (beta;
-    requires AICore beta enrollment, so not recommended on a primary phone).
+    `gemini-2.5-flash`).
 - **Authentic iOS assistant sounds** — the listening/thinking/end chimes from
   the iOS `AssistantServices.framework`, extracted and converted to WAV
   (`app/src/main/res/raw/`).
@@ -86,8 +90,21 @@ JBR works).
 
 Install with `adb install -r app/build/outputs/apk/debug/app-debug.apk`.
 
-Signed release builds are published on the project's **GitHub Releases** page
-(single APK, ~45 MB).
+A minified release APK is also built by GitHub Actions on pushes to `master`,
+`main`, and `cursor/**` branches (workflow: `.github/workflows/release-apk.yml`).
+The workflow signs it with a throwaway keystore created in the runner and
+uploads `siridroid-release` as a workflow artifact. Download it from the
+Actions run for that commit. That keystore is not committed.
+
+To build the same minified APK locally, create `release-keystore.properties`
+(gitignored) and run `./gradlew :app:assembleRelease`:
+
+```
+storeFile=/absolute/path/to/sideload.keystore
+storePassword=...
+keyAlias=...
+keyPassword=...
+```
 
 ## First run
 
@@ -95,7 +112,10 @@ Signed release builds are published on the project's **GitHub Releases** page
    (direct message sending), **contacts** (finding "John" / "Mom"), and
    notifications.
 2. Tap **Start assistant** — the app will download the VOSK English model
-   (~40 MB, one time, stored on-device), then begin listening for the wake word.
+   (~40 MB, one time, from `https://alphacephei.com`, stored on-device), then
+   begin listening for the wake word. With the wake word switched off it stays
+   idle instead, and the microphone stays closed until you tap **Talk** or use
+   the side button.
 3. Say **"Hey Siri …"** followed by a request. A progress orb shows the
    assistant's state, and the conversation is logged on screen.
 
@@ -122,10 +142,9 @@ defaults:
 | Pollinations | `https://text.pollinations.ai/openai` | `openai`    |
 | Groq (free)  | `https://api.groq.com/openai/v1`         | `openai/gpt-oss-20b` |
 | Gemini (cloud) | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-2.5-flash` |
-| Gemini Nano  | — (on-device, no key, beta)         | —             |
 
-Other settings: wake phrase (comma-separated alternatives supported), listening
-sounds on/off.
+Other settings: wake word on/off, wake phrase (comma-separated alternatives
+supported), listening sounds on/off.
 
 ## How it works
 
@@ -133,6 +152,6 @@ sounds on/off.
   model → mic → wake-word spotting → capture → command/AI → TTS.
 - `speech/VoskEngine.kt` — VOSK recognizer in two modes (wake grammar vs. full
   vocabulary); `speech/TtsEngine.kt` — Android TextToSpeech.
-- `ai/` — provider interface, OpenAI-compatible client, Gemini Nano client.
+- `ai/` — provider interface and OpenAI-compatible client (Ollama included).
 - `commands/CommandEngine.kt` — on-device commands.
 - `ui/` — Compose screens (orb + conversation, settings).

@@ -22,8 +22,7 @@ enum class AiProviderType(
     GROK("grok", "Grok (xAI)", "https://api.x.ai/v1", "grok-4.5"),
     POLLINATIONS("pollinations", "Pollinations (free, no key)", "https://text.pollinations.ai/openai", "openai"),
     GROQ("groq", "Groq (free tier)", "https://api.groq.com/openai/v1", "openai/gpt-oss-20b"),
-    GEMINI_API("gemini-api", "Gemini (cloud, free tier)", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
-    GEMINI_NANO("gemini-nano", "Gemini Nano (on-device, beta)", "", "");
+    GEMINI_API("gemini-api", "Gemini (cloud, free tier)", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash");
 
     companion object {
         fun fromId(id: String): AiProviderType =

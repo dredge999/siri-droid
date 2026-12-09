@@ -30,7 +30,6 @@ interface AiProvider {
 object AiProviderFactory {
     fun create(settings: AppSettings): AiProvider? = when (settings.aiProvider) {
         AiProviderType.NONE -> null
-        AiProviderType.GEMINI_NANO -> GeminiNanoProvider()
         else -> OpenAiCompatProvider(
             baseUrl = settings.aiBaseUrl,
             apiKey = settings.aiApiKey,
@@ -55,6 +54,8 @@ class OpenAiCompatProvider(
 
     private val modelName = model.ifBlank { provider.defaultModel }
     private val client = OkHttpClient.Builder()
+        .followRedirects(false)
+        .followSslRedirects(false)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(180, TimeUnit.SECONDS)
         .build()
@@ -62,6 +63,9 @@ class OpenAiCompatProvider(
     override suspend fun complete(systemPrompt: String, userText: String): String =
         withContext(Dispatchers.IO) {
             val endpoint = baseUrl.trimEnd('/') + "/chat/completions"
+            assertEndpointAllowed(endpoint)
+            // The body is only the fixed system prompt and this utterance.
+            // Contacts, SMS, and earlier turns are not included.
             val payload = buildJsonObject {
                 // Pollinations' anonymous tier must NOT get a model name: sending
                 // one routes the request to their paid tier, which answers 402.
@@ -81,32 +85,60 @@ class OpenAiCompatProvider(
                 put("stream", false)
             }.toString()
 
-            val req = Request.Builder()
-                .url(endpoint)
-                .post(payload.toRequestBody("application/json".toMediaType()))
-                .apply {
-                    if (apiKey.isNotBlank()) header("Authorization", "Bearer $apiKey")
+            var url = endpoint
+            var hops = 0
+            while (hops < 3) {
+                val req = Request.Builder()
+                    .url(url)
+                    .post(payload.toRequestBody("application/json".toMediaType()))
+                    .apply {
+                        if (apiKey.isNotBlank()) header("Authorization", "Bearer $apiKey")
+                    }
+                    .build()
+                var redirectedTo: String? = null
+                client.newCall(req).execute().use { resp ->
+                    if (resp.code in 300..399) {
+                        val loc = resp.header("Location")
+                        if (loc.isNullOrBlank()) {
+                            throw IOException("The AI server redirected, which was blocked.")
+                        }
+                        val next = resp.request.url.resolve(loc)
+                            ?: throw IOException("The AI server sent a bad redirect.")
+                        if (!next.host.equals(resp.request.url.host, ignoreCase = true)) {
+                            throw IOException("Refusing a redirect to a different server.")
+                        }
+                        assertEndpointAllowed(next.toString())
+                        redirectedTo = next.toString()
+                        return@use
+                    }
+                    val body = resp.body?.string() ?: ""
+                    if (!resp.isSuccessful) {
+                        throw IOException(friendlyError(resp.code, body))
+                    }
+                    val content = try {
+                        val root = Json.parseToJsonElement(body).jsonObject
+                        root["choices"]
+                            ?.jsonArray
+                            ?.firstOrNull()
+                            ?.jsonObject
+                            ?.get("message")
+                            ?.jsonObject
+                            ?.get("content")
+                            ?.jsonPrimitive
+                            ?.content
+                            ?.trim()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        throw IOException("The AI response could not be read.")
+                    }
+                    return@withContext content ?: throw IOException("Empty response from $name")
                 }
-                .build()
-
-            client.newCall(req).execute().use { resp ->
-                val body = resp.body?.string() ?: ""
-                if (!resp.isSuccessful) {
-                    throw IOException(friendlyError(resp.code, body))
-                }
-                val root = Json.parseToJsonElement(body).jsonObject
-                root["choices"]
-                    ?.jsonArray
-                    ?.firstOrNull()
-                    ?.jsonObject
-                    ?.get("message")
-                    ?.jsonObject
-                    ?.get("content")
-                    ?.jsonPrimitive
-                    ?.content
-                    ?.trim()
-                    ?: throw IOException("Empty response from $name")
+                val nextUrl = redirectedTo ?: throw IOException("The AI server redirected, which was blocked.")
+                url = nextUrl
+                hops++
             }
+            throw IOException("The AI server redirected too many times.")
         }
 
     /** Turns raw HTTP failures into short, speakable messages (no JSON garbage). */

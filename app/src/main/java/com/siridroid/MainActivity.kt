@@ -5,11 +5,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.util.Log
-import androidx.lifecycle.lifecycleScope
-import com.siridroid.ai.GeminiNanoProvider
-import com.siridroid.service.AssistantService
-import kotlinx.coroutines.launch
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -31,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import com.siridroid.core.App
+import com.siridroid.service.AssistantService
 import com.siridroid.ui.AssistantScreen
 import com.siridroid.ui.SettingsScreen
 import com.siridroid.ui.SiriDroidTheme
@@ -45,10 +41,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         App.context = applicationContext
         requestNeededPermissions()
-        when (intent?.action) {
-            Intent.ACTION_ASSIST -> handleAssist()
-            ACTION_TEST_GEMINI -> runGeminiTest()
-        }
+        if (intent?.action == Intent.ACTION_ASSIST) handleAssist()
         setContent {
             SiriDroidTheme {
                 MainScreen()
@@ -66,31 +59,12 @@ class MainActivity : ComponentActivity() {
 
     /**
      * The system delivers ACTION_ASSIST when SiriDroid is the default assistant
-     * (side-button hold, assistant gesture). Start the engine and begin listening
-     * immediately, like pressing the Talk button.
+     * (side-button hold, assistant gesture). Start the engine and begin a
+     * push-to-talk capture, like pressing the Talk button.
      */
     private fun handleAssist() {
         AssistantService.start(this)
         AssistantService.capture(this)
-    }
-
-    /** Diagnostic: runs the Gemini Nano provider directly and logs the outcome (triggered via adb). */
-    private fun runGeminiTest() {
-        lifecycleScope.launch {
-            val result = try {
-                GeminiNanoProvider().complete(
-                    "You are a diagnostic test for an on-device assistant. Reply with exactly one word.",
-                    "Are you working? Reply with exactly one word.",
-                )
-            } catch (e: Exception) {
-                "EXCEPTION ${e.javaClass.simpleName}: ${e.message}"
-            }
-            Log.i("GeminiTest", "RESULT: $result")
-        }
-    }
-
-    private companion object {
-        const val ACTION_TEST_GEMINI = "com.siridroid.action.TEST_GEMINI"
     }
 
     private fun requestNeededPermissions() {

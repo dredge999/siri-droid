@@ -16,27 +16,33 @@ import androidx.core.app.NotificationCompat
 import com.siridroid.MainActivity
 import com.siridroid.R
 import com.siridroid.ai.AiProviderFactory
+import com.siridroid.audio.AudioEngine
 import com.siridroid.commands.CommandEngine
 import com.siridroid.core.AppSettings
 import com.siridroid.core.AssistantBridge
 import com.siridroid.core.Phase
 import com.siridroid.core.Settings
-import com.siridroid.audio.AudioEngine
 import com.siridroid.models.ModelManager
 import com.siridroid.sounds.SiriSound
 import com.siridroid.sounds.SoundPlayer
 import com.siridroid.speech.TtsEngine
 import com.siridroid.speech.VoskEngine
 import com.siridroid.speech.VoskEvent
-import kotlinx.coroutines.CancellationException
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 
 class AssistantService : Service() {
 
@@ -44,7 +50,6 @@ class AssistantService : Service() {
         private const val ACTION_START = "com.siridroid.action.START"
         private const val ACTION_STOP = "com.siridroid.action.STOP"
         private const val ACTION_CAPTURE = "com.siridroid.action.CAPTURE"
-        private const val ACTION_TEST_GEMINI = "com.siridroid.action.TEST_GEMINI"
         private const val CHANNEL_ID = "assistant"
         private const val NOTIF_ID = 1
         private const val CAPTURE_TIMEOUT_MS = 10_000L
@@ -78,15 +83,28 @@ class AssistantService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var engineJob: Job? = null
     private var settingsJob: Job? = null
-    private var pendingCapture = false
-    private var captureToken = 0L
+    private val nudges = Channel<Unit>(Channel.CONFLATED)
+    private val settingsLoadedOnce = CompletableDeferred<Unit>()
+    private val captureToken = AtomicLong(0)
 
+    @Volatile
+    private var pendingCapture = false
+
+    @Volatile
+    private var releaseMicAfterRead = false
+
+    @Volatile
+    private var destroyed = false
+
+    private var foregroundStarted = false
     private var initialized = false
     private lateinit var tts: TtsEngine
     private lateinit var sounds: SoundPlayer
     private lateinit var audio: AudioEngine
     private lateinit var vosk: VoskEngine
     private lateinit var commands: CommandEngine
+
+    @Volatile
     private var currentSettings = AppSettings()
 
     override fun onCreate() {
@@ -102,14 +120,7 @@ class AssistantService : Service() {
             commands = CommandEngine(this)
             createNotificationChannel()
         }
-        settingsJob?.cancel()
-        settingsJob = scope.launch {
-            Settings.settingsFlow.collect { s ->
-                val phraseChanged = s.wakePhrase != currentSettings.wakePhrase
-                currentSettings = s
-                if (phraseChanged) vosk.setWakePhrase(s.wakePhrase)
-            }
-        }
+        observeSettings()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -121,19 +132,20 @@ class AssistantService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_CAPTURE -> pendingCapture = true
-            ACTION_TEST_GEMINI -> {
-                startForeground()
-                testGemini()
-                return START_NOT_STICKY
-            }
             else -> Unit
         }
-        startForeground()
+        // Claim a non-microphone foreground type immediately. The engine
+        // upgrades to the microphone type only while AudioRecord is open.
+        if (!foregroundStarted) {
+            startAsForeground(microphone = false)
+            foregroundStarted = true
+        }
         startEngine()
         return START_STICKY
     }
 
     override fun onDestroy() {
+        destroyed = true
         stopEngine()
         settingsJob?.cancel()
         scope.cancel()
@@ -144,6 +156,7 @@ class AssistantService : Service() {
         }
         AssistantBridge.setRunning(false)
         AssistantBridge.setPhase(Phase.IDLE)
+        foregroundStarted = false
         instance = null
         super.onDestroy()
     }
@@ -152,64 +165,193 @@ class AssistantService : Service() {
 
     // ---------------------------------------------------------------- engine
 
+    private fun observeSettings() {
+        settingsJob?.cancel()
+        settingsJob = scope.launch {
+            var previous: AppSettings? = null
+            Settings.settingsFlow.collect { incoming ->
+                val prev = previous
+                previous = incoming
+                currentSettings = incoming
+                if (prev == null) {
+                    if (initialized) vosk.setWakePhrase(incoming.wakePhrase)
+                    if (!settingsLoadedOnce.isCompleted) settingsLoadedOnce.complete(Unit)
+                } else if (initialized) {
+                    if (incoming.wakePhrase != prev.wakePhrase) vosk.setWakePhrase(incoming.wakePhrase)
+                    if (incoming.wakeWordEnabled != prev.wakeWordEnabled) {
+                        onWakeWordToggled(incoming.wakeWordEnabled)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun onWakeWordToggled(enabled: Boolean) {
+        if (!enabled) {
+            // A capture already in progress may finish; everything else drops the mic now.
+            if (AssistantBridge.phase.value != Phase.CAPTURING) {
+                releaseMicAfterRead = true
+                if (audio.running) audio.interrupt() else nudgeEngine()
+            }
+        } else {
+            nudgeEngine()
+        }
+    }
+
     private fun startEngine() {
-        if (engineJob?.isActive == true) return
+        if (engineJob?.isActive == true) {
+            nudgeEngine()
+            return
+        }
         engineJob = scope.launch {
             try {
-                if (!hasRecordPermission()) {
-                    AssistantBridge.setError("Microphone permission is required.")
-                    AssistantBridge.setPhase(Phase.ERROR)
-                    return@launch
-                }
-
-                AssistantBridge.setPhase(Phase.LOADING_MODEL)
-                if (!ModelManager.isInstalled(this@AssistantService)) {
-                    ModelManager.ensureInstalled(this@AssistantService)
-                }
-                vosk.loadModel(ModelManager.modelDir(this@AssistantService).absolutePath)
-                vosk.setWakePhrase(currentSettings.wakePhrase)
-
-                if (!audio.start()) {
-                    AssistantBridge.setError("Could not open the microphone.")
-                    AssistantBridge.setPhase(Phase.ERROR)
-                    return@launch
-                }
-                vosk.start()
-                AssistantBridge.setPhase(Phase.LISTENING)
-                AssistantBridge.setError(null)
-
-                val chunk = ByteArray(AudioEngine.CHUNK_BYTES)
-                while (audio.running && isActive) {
-                    // Manual capture (Talk button, side button / assistant gesture)
-                    // may arrive after the engine is already listening.
-                    if (pendingCapture) {
-                        pendingCapture = false
-                        onWake(manual = true)
-                    }
-                    val n = audio.read(chunk)
-                    if (n <= 0) continue
-                    when (val ev = vosk.feed(chunk, n)) {
-                        is VoskEvent.Partial -> handlePartial(ev.text)
-                        is VoskEvent.Final -> handleFinal(ev.text)
-                        null -> Unit
-                    }
-                }
+                runEngine()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 AssistantBridge.setError(e.message ?: "Assistant error: ${e.javaClass.simpleName}")
                 AssistantBridge.setPhase(Phase.ERROR)
+                releaseMicrophone()
+                startAsForeground(microphone = false)
             }
         }
     }
 
-    private fun stopEngine() {
-        engineJob?.cancel()
-        engineJob = null
+    private suspend fun runEngine() {
+        if (!hasRecordPermission()) {
+            AssistantBridge.setError("Microphone permission is required.")
+            AssistantBridge.setPhase(Phase.ERROR)
+            startAsForeground(microphone = false)
+            return
+        }
+        settingsLoadedOnce.await()
+        if (!currentCoroutineContext().isActive || destroyed) return
+
+        AssistantBridge.setPhase(Phase.LOADING_MODEL)
+        if (!ModelManager.isInstalled(this@AssistantService)) {
+            ModelManager.ensureInstalled(this@AssistantService)
+        }
+        if (!currentCoroutineContext().isActive || destroyed) return
+        vosk.loadModel(ModelManager.modelDir(this@AssistantService).absolutePath)
+        vosk.setWakePhrase(currentSettings.wakePhrase)
+        AssistantBridge.setError(null)
+
+        while (currentCoroutineContext().isActive && !destroyed) {
+            val phase = AssistantBridge.phase.value
+            if (phase == Phase.ERROR) {
+                startAsForeground(microphone = false)
+                waitForNudge()
+                if (!currentCoroutineContext().isActive || destroyed) return
+                AssistantBridge.setError(null)
+                continue
+            }
+            val wakeOn = currentSettings.wakeWordEnabled
+            val busy = phase == Phase.THINKING || phase == Phase.SPEAKING
+            if (!wakeOn && (busy || !pendingCapture)) {
+                if (!busy &&
+                    (phase == Phase.LISTENING || phase == Phase.CAPTURING || phase == Phase.LOADING_MODEL)
+                ) {
+                    AssistantBridge.setTranscript("")
+                    AssistantBridge.setPhase(Phase.IDLE)
+                }
+                startAsForeground(microphone = false)
+                waitForNudge()
+                continue
+            }
+            listen(pushToTalk = pendingCapture || !wakeOn)
+        }
+    }
+
+    /**
+     * Holds the microphone until wake-word mode is turned off, the capture
+     * session ends while wake word is off, or the engine is stopped.
+     * With the wake word on, this returns only when that session should end.
+     */
+    private suspend fun listen(pushToTalk: Boolean) {
+        startAsForeground(microphone = true)
+        try {
+            if (!audio.start()) {
+                AssistantBridge.setError("Could not open the microphone.")
+                AssistantBridge.setPhase(Phase.ERROR)
+                return
+            }
+            vosk.start()
+            AssistantBridge.setError(null)
+            if (pushToTalk || pendingCapture) {
+                pendingCapture = false
+                onWake(manual = true)
+            } else {
+                AssistantBridge.setPhase(Phase.LISTENING)
+            }
+            val chunk = ByteArray(AudioEngine.CHUNK_BYTES)
+            while (currentCoroutineContext().isActive && audio.running && !releaseMicAfterRead) {
+                if (!currentSettings.wakeWordEnabled &&
+                    AssistantBridge.phase.value == Phase.LISTENING
+                ) {
+                    return
+                }
+                if (pendingCapture) {
+                    val phase = AssistantBridge.phase.value
+                    if (phase != Phase.THINKING && phase != Phase.SPEAKING) {
+                        pendingCapture = false
+                        onWake(manual = true)
+                    }
+                }
+                val n = audio.read(chunk)
+                if (releaseMicAfterRead || !audio.running) return
+                if (n <= 0) continue
+                when (val ev = vosk.feed(chunk, n)) {
+                    is VoskEvent.Partial -> handlePartial(ev.text)
+                    is VoskEvent.Final -> handleFinal(ev.text)
+                    null -> Unit
+                }
+            }
+        } finally {
+            releaseMicAfterRead = false
+            releaseMicrophone()
+            val phase = AssistantBridge.phase.value
+            if (!currentSettings.wakeWordEnabled &&
+                phase != Phase.THINKING && phase != Phase.SPEAKING && phase != Phase.ERROR
+            ) {
+                AssistantBridge.setTranscript("")
+                AssistantBridge.setPhase(Phase.IDLE)
+            }
+            if (!currentSettings.wakeWordEnabled || phase == Phase.ERROR) {
+                startAsForeground(microphone = false)
+            }
+        }
+    }
+
+    private fun releaseMicrophone() {
         audio.stop()
-        vosk.stop()
-        tts.stop()
+        if (initialized) vosk.stop()
+    }
+
+    private fun stopEngine() {
+        val job = engineJob
+        engineJob = null
+        releaseMicAfterRead = true
+        if (initialized) audio.interrupt()
+        job?.cancel()
+        runBlocking {
+            withTimeoutOrNull(2_000) { job?.join() }
+        }
+        if (initialized) {
+            releaseMicrophone()
+            tts.stop()
+        }
+        releaseMicAfterRead = false
+        pendingCapture = false
+        AssistantBridge.setTranscript("")
         AssistantBridge.setPhase(Phase.IDLE)
+    }
+
+    private fun nudgeEngine() {
+        nudges.trySend(Unit)
+    }
+
+    private suspend fun waitForNudge() {
+        nudges.receive()
     }
 
     // ----------------------------------------------------------- event handling
@@ -217,7 +359,7 @@ class AssistantService : Service() {
     private fun handlePartial(text: String) {
         if (text.isBlank()) return
         when (AssistantBridge.phase.value) {
-            Phase.LISTENING -> if (isWakePhrase(text)) onWake(manual = false)
+            Phase.LISTENING -> if (currentSettings.wakeWordEnabled && isWakePhrase(text)) onWake(manual = false)
             Phase.CAPTURING -> AssistantBridge.setTranscript(text)
             else -> Unit
         }
@@ -226,7 +368,7 @@ class AssistantService : Service() {
     private fun handleFinal(text: String) {
         when (AssistantBridge.phase.value) {
             Phase.LISTENING -> {
-                if (isWakePhrase(text)) onWake(manual = false)
+                if (currentSettings.wakeWordEnabled && isWakePhrase(text)) onWake(manual = false)
                 vosk.reset()
             }
             Phase.CAPTURING -> {
@@ -244,9 +386,11 @@ class AssistantService : Service() {
     }
 
     private fun onWake(manual: Boolean) {
-        if (AssistantBridge.phase.value != Phase.LISTENING &&
-            AssistantBridge.phase.value != Phase.CAPTURING
-        ) return
+        val phase = AssistantBridge.phase.value
+        val allowed = phase == Phase.LISTENING || phase == Phase.CAPTURING ||
+            (manual && (phase == Phase.IDLE || phase == Phase.LOADING_MODEL))
+        if (!allowed) return
+        if (!manual && !currentSettings.wakeWordEnabled) return
 
         if (currentSettings.listeningSounds) {
             sounds.play(
@@ -254,61 +398,64 @@ class AssistantService : Service() {
                     SiriSound.AI_LISTENING_START else SiriSound.LISTENING_START
             )
         }
-        captureToken++
-        val token = captureToken
+        val token = captureToken.incrementAndGet()
         AssistantBridge.setTranscript("")
         vosk.setMode(VoskEngine.Mode.CAPTURE)
         AssistantBridge.setPhase(Phase.CAPTURING)
+        startAsForeground(microphone = true)
 
         scope.launch {
             delay(CAPTURE_TIMEOUT_MS)
-            if (captureToken == token && AssistantBridge.phase.value == Phase.CAPTURING) {
+            if (captureToken.get() == token && AssistantBridge.phase.value == Phase.CAPTURING) {
                 cancelCapture()
             }
         }
     }
 
     private fun cancelCapture() {
-        captureToken++
+        captureToken.incrementAndGet()
         if (currentSettings.listeningSounds) sounds.play(SiriSound.CANCELLED)
-        vosk.setMode(VoskEngine.Mode.WAKE)
-        vosk.reset()
         AssistantBridge.setTranscript("")
-        AssistantBridge.setPhase(Phase.LISTENING)
+        if (currentSettings.wakeWordEnabled) {
+            vosk.setMode(VoskEngine.Mode.WAKE)
+            vosk.reset()
+            AssistantBridge.setPhase(Phase.LISTENING)
+            startAsForeground(microphone = true)
+        } else {
+            releaseMicAfterRead = true
+            audio.interrupt()
+            AssistantBridge.setPhase(Phase.IDLE)
+        }
     }
 
     private fun onQuery(text: String) {
-        captureToken++
+        captureToken.incrementAndGet()
         if (currentSettings.listeningSounds) sounds.play(SiriSound.LISTENING_END)
+        // Wake word off: this utterance is done, so the read loop must drop the mic
+        // before thinking and speaking. The loop is on this thread, past read().
+        if (!currentSettings.wakeWordEnabled) releaseMicAfterRead = true
         AssistantBridge.setPhase(Phase.THINKING)
 
         scope.launch {
             val reply = commands.tryHandle(text) ?: aiReply(text)
             AssistantBridge.addMessage(text, reply)
             AssistantBridge.setPhase(Phase.SPEAKING)
-            tts.speak(reply) {
-                scope.launch {
-                    vosk.setMode(VoskEngine.Mode.WAKE)
-                    vosk.reset()
-                    AssistantBridge.setTranscript("")
-                    AssistantBridge.setPhase(Phase.LISTENING)
-                }
-            }
+            tts.speak(reply) { afterSpeaking() }
         }
     }
 
-    /** Diagnostic hook: runs Gemini Nano directly and logs the outcome, no voice needed. */
-    private fun testGemini() {
+    private fun afterSpeaking() {
         scope.launch {
-            val result = try {
-                com.siridroid.ai.GeminiNanoProvider().complete(
-                    "You are a diagnostic test for an on-device assistant. Reply with exactly one word.",
-                    "Are you working? Reply with exactly one word.",
-                )
-            } catch (e: Exception) {
-                "EXCEPTION ${e.javaClass.simpleName}: ${e.message}"
+            AssistantBridge.setTranscript("")
+            if (currentSettings.wakeWordEnabled && audio.running) {
+                vosk.setMode(VoskEngine.Mode.WAKE)
+                vosk.reset()
+                AssistantBridge.setPhase(Phase.LISTENING)
+                startAsForeground(microphone = true)
+            } else {
+                AssistantBridge.setPhase(Phase.IDLE)
+                if (currentSettings.wakeWordEnabled || pendingCapture) nudgeEngine()
             }
-            android.util.Log.i("GeminiTest", "RESULT: $result")
         }
     }
 
@@ -339,7 +486,24 @@ class AssistantService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
-    private fun startForeground() {
+    private fun startAsForeground(microphone: Boolean) {
+        val notification = buildNotification(microphone)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val type = if (microphone) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            }
+            startForeground(NOTIF_ID, notification, type)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && microphone) {
+            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
+        foregroundStarted = true
+    }
+
+    private fun buildNotification(microphone: Boolean): Notification {
         val contentIntent = PendingIntent.getActivity(
             this,
             0,
@@ -358,21 +522,24 @@ class AssistantService : Service() {
             Intent(this, AssistantService::class.java).setAction(ACTION_CAPTURE),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(getString(R.string.notification_title))
-            .setContentText(getString(R.string.notification_text, "Hey Siri"))
+        val title = when {
+            !microphone -> getString(R.string.notification_title_idle)
+            !currentSettings.wakeWordEnabled -> getString(R.string.notification_title_capture)
+            else -> getString(R.string.notification_title)
+        }
+        val text = when {
+            !microphone -> getString(R.string.notification_text_idle)
+            !currentSettings.wakeWordEnabled -> getString(R.string.notification_text_capture)
+            else -> getString(R.string.notification_text, currentSettings.wakePhrase.ifBlank { "Hey Siri" })
+        }
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(title)
+            .setContentText(text)
             .setSmallIcon(R.drawable.ic_notification)
             .setOngoing(true)
             .setContentIntent(contentIntent)
             .addAction(0, "Talk", captureIntent)
             .addAction(0, getString(R.string.notification_stop), stopIntent)
             .build()
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else {
-            startForeground(NOTIF_ID, notification)
-        }
     }
-
 }
